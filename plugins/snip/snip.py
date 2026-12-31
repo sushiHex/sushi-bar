@@ -209,6 +209,9 @@ def set_clipboard_image(path: Path) -> bool:
     like C:\\Users\\O'Brien\\... would otherwise break the literal).
     """
     ps = (
+        # Without Stop, a SetImage that throws (clipboard held by another app) is
+        # forgotten once Dispose succeeds: exit code 0, and nothing was copied.
+        "$ErrorActionPreference='Stop';"
         "Add-Type -AssemblyName System.Windows.Forms;"
         "Add-Type -AssemblyName System.Drawing;"
         "$i=[System.Drawing.Image]::FromFile($env:SNIP_IMG);"
@@ -292,6 +295,13 @@ def _parse_spec(raw: str) -> tuple[int, int]:
 
 
 def main() -> int:
+    # Claude Code reads the printed path as UTF-8, but a piped stdout defaults to
+    # the ANSI code page: a user folder like C:\Users\José came out unreadable.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # no stdout (pythonw)
+        pass
+
     # Before anything reads a coordinate. This used to live only inside
     # _overlay(), which box and window mode open and screen mode does not - so
     # screen mode ran DPI-unaware and Windows handed it virtualized coordinates

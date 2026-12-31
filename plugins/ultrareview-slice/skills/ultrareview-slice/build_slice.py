@@ -45,6 +45,10 @@ def expand(worktree: Path, specs: list[str]) -> list[str]:
 
 
 def main() -> None:
+    # File names hold any character; a piped stdout on Windows defaults to the
+    # ANSI code page, and `python -I` ignores PYTHONUTF8.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--worktree", type=Path, required=True)
@@ -67,6 +71,16 @@ def main() -> None:
             sys.exit(f"{worktree} has uncommitted changes; refusing to reset it")
         if git(worktree, "rev-parse", "--abbrev-ref", "HEAD").strip() != options.branch:
             sys.exit(f"{worktree} is not on branch {options.branch}")
+        # Fixes committed on top of the last slice: the reset would drop them.
+        only_here = git(worktree, "-c", "log.showSignature=false", "log", "--format=%s", "HEAD", "--not",
+                        options.base_ref, f"--exclude={options.branch}", "--branches", "--remotes", "--tags")
+        fixes = [s for s in only_here.splitlines() if not s.startswith(("audit base: ", "audit slice: "))]
+        if only_here.startswith("audit slice: "):  # as built, it restores the tree the base cut up
+            built, original = git(worktree, "rev-parse", "HEAD^{tree}", "HEAD~2^{tree}").split()
+            fixes += ["amended"] if built != original else []
+        if fixes:
+            sys.exit(f"{worktree} has {len(fixes)} commit(s) that no other branch has; refusing to drop "
+                     f"them. Keep them first: git -C \"{worktree}\" branch <new name>")
         git(worktree, "reset", "-q", "--hard", options.base_ref)
     else:
         git(repo, "worktree", "add", "-q", "-b", options.branch, str(worktree),
@@ -76,6 +90,9 @@ def main() -> None:
     chosen: list[str] = []
     lines = 0
     for name in expand(worktree, options.paths):
+        if not (worktree / name).is_file():  # a submodule, or a link to nothing or to a folder
+            print(f"skipped (not a file): {name}", file=sys.stderr)
+            continue
         size = line_count(worktree / name)
         if len(chosen) < options.max_files and lines + size <= budget:
             chosen.append(name)

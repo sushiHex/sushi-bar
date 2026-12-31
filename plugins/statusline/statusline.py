@@ -13,8 +13,10 @@ Cross-platform. No third-party deps. Set SUSHI_STATUSLINE_ASCII=1 for a glyph-fr
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 
@@ -27,18 +29,16 @@ except Exception:
 
 ASCII = bool(os.environ.get("SUSHI_STATUSLINE_ASCII"))
 if ASCII:
-    BAR_F, BAR_E, BR_PRE, CLK, FAST = "#", "-", "", "", "fast"
+    BAR_F, BAR_E, BR_PRE, CLK, FAST, DOT = "#", "-", "", "", "fast", "/"
 else:
-    BAR_F, BAR_E, BR_PRE, CLK, FAST = "▒", "░", "⎇ ", "⧗ ", "⚡fast"
+    BAR_F, BAR_E, BR_PRE, CLK, FAST, DOT = "▒", "░", "⎇ ", "⧗ ", "⚡fast", "·"
 
 CYAN, GREY, WHITE, GREEN, YELLOW, RED, MAGENTA, BLUE = (
     "96", "90", "97", "92", "93", "91", "95", "94",
 )
 MODEL_GRAY = "38;5;245"  # medium gray, matching Claude Code's dim hint text (e.g. "(shift+tab to cycle)")
 # Ultracode's own colour in Claude Code's dark themes, rgb(175,135,255) — the
-# nearest 256-colour cell. It reads as a mode, not another dim attribute, which
-# is the point: ultracode is the one effort setting that changes what the
-# session does rather than only how hard it thinks.
+# nearest 256-colour cell.
 ULTRA = "38;5;141"
 LGRAY = "37"  # light gray — the context %, one step below bright white
 
@@ -66,7 +66,9 @@ GRAY_TRACK = "38;5;237"
 
 def read_json() -> dict:
     try:
-        return json.load(sys.stdin)
+        # Claude Code writes UTF-8, but Windows opens a piped stdin in the ANSI code
+        # page: an accented folder name would then match no branch and no transcript.
+        return json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
     except Exception:
         return {}
 
@@ -74,6 +76,12 @@ def read_json() -> dict:
 def git_branch(cwd: str) -> str:
     """Read the branch from .git/HEAD without spawning git. Handles worktrees (.git file)."""
     try:
+        # As git does, look upwards: the session may sit in a subfolder of the repo.
+        while not os.path.exists(os.path.join(cwd, ".git")):
+            parent = os.path.dirname(cwd)
+            if parent == cwd:
+                return ""
+            cwd = parent
         gitpath = os.path.join(cwd, ".git")
         if os.path.isfile(gitpath):  # worktree: '.git' is a file 'gitdir: <path>'
             with open(gitpath, "r", encoding="utf-8", errors="replace") as fh:
@@ -88,8 +96,8 @@ def git_branch(cwd: str) -> str:
             head = os.path.join(gitpath, "HEAD")
         with open(head, "r", encoding="utf-8", errors="replace") as fh:
             ref = fh.readline().strip()
-        if ref.startswith("ref:"):
-            return ref.rsplit("/", 1)[-1]
+        if ref.startswith("ref:"):  # whole: feature/login and fix/login are two branches
+            return ref[len("ref:"):].strip().removeprefix("refs/heads/")
         return ref[:7] if ref else ""  # detached HEAD -> short sha
     except Exception:
         return ""
@@ -149,101 +157,223 @@ def quota_seg(window: dict) -> str:
     return c(sev_color(pct), f"{int(round(pct))}%") + c(GREY, tail)
 
 
-# Where the last-seen effort level and transcript offset are remembered, so a
-# transcript that reaches tens of megabytes is read once and then only appended
-# to. Beside the status line's own plugin data rather than in the project.
-_EFFORT_CACHE = os.path.join(
-    os.path.expanduser("~"), ".claude", "sushi-bar-effort.json"
-)
-
-_EFFORT_MARK = "<local-command-stdout>Set effort level to "
-_EFFORT_MARK_B = _EFFORT_MARK.encode("utf-8")
+def config_dir() -> str:
+    """Claude Code's own folder: ~/.claude, unless CLAUDE_CONFIG_DIR moves it."""
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
 
 
-def _scan_effort(raw: bytes, offset: int, fallback: str) -> tuple[str, int]:
-    """Scan appended bytes, returning (level, new_offset).
+# One small state file per transcript, so sessions open side by side don't evict
+# each other's position and send every render back to the start of the file.
+_EFFORT_DIR = os.path.join(config_dir(), "sushi-bar-effort")
 
-    Bytes rather than text: the offset is a byte position, and reading in text
-    mode on Windows collapses CRLF to LF, so len(text) is short of the real
-    offset and the next read starts mid-record.
+# With the quote that opens the JSON string: `content` must start with the tag.
+_EFFORT_NEEDLE = b'"<local-command-stdout>'
+
+# What `/effort` prints from Claude Code 2.1.284 on: "Ultracode on (this session
+# only): ...", "Ultracode off. ...", or from its slider "Set effort level to high
+# (...): ... · Ultracode on". A level without that ending leaves ultracode as it was.
+# Older versions printed "Set effort level to ultracode", which isn't read: it was
+# for that session only, and a newer version has started the session anew since.
+_TOGGLE = re.compile(r"<local-command-stdout>(?:Ultracode (on|off)\b"
+                     r"|Set effort level to .*\WUltracode (on|off)</local-command-stdout>)", re.S)
+
+_CHUNK = 1 << 18       # bytes held in memory at a time
+_MAX_RECORD = 1 << 16  # how far to look for either end of a line; /effort's are under 1 KB
+_STEP = 1 << 24        # older bytes searched between saves
+_BUDGET = 0.25         # seconds a render may spend on older bytes
+
+
+def _read(fh, start: int, end: int) -> bytes:
+    fh.seek(start)
+    return fh.read(end - start)
+
+
+def _complete_end(fh, lo: int, hi: int) -> int:
+    """Where the last complete line in [lo, hi) ends; `lo` if there is none.
+
+    What follows is a record still being written, left for the next pass. One
+    already longer than _MAX_RECORD is no /effort record, so nothing waits for
+    it: otherwise every render would read it again.
+    """
+    start = max(lo, hi - _MAX_RECORD)
+    cut = _read(fh, start, hi).rfind(b"\n")
+    if cut >= 0:
+        return start + cut + 1
+    return lo if start == lo else hi
+
+
+def _line_around(fh, buf: bytes, base: int, hit: int, widen: bool = True) -> tuple[int, bytes]:
+    """(start, line) for the line holding `buf[hit]`; `buf` was read at `base`.
+
+    A line that runs past `buf` is looked for up to _MAX_RECORD each way. One
+    longer than that comes back empty, with the start of what was looked at.
+    """
+    head, tail = buf.rfind(b"\n", 0, hit) + 1, buf.find(b"\n", hit)
+    if tail >= 0 and (head or not base):
+        return base + head, buf[head:tail]
+    if not widen:
+        return base + head, b""
+    at = base + hit
+    base = max(0, at - _MAX_RECORD)
+    return _line_around(fh, _read(fh, base, at + _MAX_RECORD), base, at - base, False)
+
+
+def _toggle_in(line: bytes) -> str:
+    """"on" or "off" if `line` is an /effort record that says so, else "".
 
     A record counts only when it is a `user` record whose `message.content` is
     a STRING. `/effort` writes its output that way; a tool result carries a
     LIST of blocks and an assistant turn is not a user record. Without both
     checks the bar reads its own output back - grepping a transcript for this
-    marker puts the marker in that transcript.
+    message puts the message in that transcript.
     """
-    level = fallback
-    lines = raw.split(b"\n")
-    # A final line with no newline is a record still being written; leave it
-    # for the next pass rather than parsing half of it.
-    remainder = lines.pop() if lines else b""
-    for line in lines:
-        if _EFFORT_MARK_B not in line:
-            continue
+    if b"Ultracode o" not in line:  # most command output; not worth parsing
+        return ""
+    try:
+        rec = json.loads(line.decode("utf-8", "replace"))
+        content = rec["message"]["content"] if rec["type"] == "user" else None
+    except Exception:
+        return ""
+    found = _TOGGLE.match(content) if isinstance(content, str) else None
+    return found.group(1) or found.group(2) if found else ""
+
+
+def _newest_toggle(fh, lo: int, hi: int) -> str:
+    """What the last ultracode toggle whose tag starts in [lo, hi) says, or "".
+
+    Searches backwards, so the newest record ends the search, and in chunks, so
+    memory stays flat however large the file or any one line in it. Each chunk
+    is read far enough past its end to hold a tag that straddles it.
+    """
+    over = len(_EFFORT_NEEDLE) - 1
+    while hi > lo:
+        start = max(lo, hi - _CHUNK)
+        buf = _read(fh, start, hi + over)
+        hi = start
+        hit = buf.rfind(_EFFORT_NEEDLE)
+        while hit >= 0:
+            head, line = _line_around(fh, buf, start, hit)
+            toggle = _toggle_in(line)
+            if toggle:
+                return toggle
+            # Go on before this line: a tool result can quote the tag hundreds
+            # of times, and each line is worth reading and parsing only once.
+            hi = min(start, head)
+            hit = buf.rfind(_EFFORT_NEEDLE, 0, max(0, head - start))
+    return ""
+
+
+def _load_effort(cache: str, path: str, size: int) -> dict | None:
+    """The saved state for `path`, or None to start again."""
+    try:
+        with open(cache, encoding="utf-8") as fh:
+            state = json.load(fh)
+        offset, back = state["offset"], state["back"]
+        if (state["path"] == path and state["ultracode"] in ("on", "off", "")
+                and isinstance(offset, int) and isinstance(back, int)
+                # A file that shrank is a rewritten one; its offset means nothing.
+                and 0 <= back <= offset <= size):
+            return state
+    except Exception:
+        pass
+    return None
+
+
+def _save_effort(cache: str, state: dict) -> None:
+    tmp = f"{cache}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(_EFFORT_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, cache)
+    except OSError:
+        # Windows refuses the replace while another render has the file open.
+        # The read still stands; only the next one repeats some of it.
         try:
-            rec = json.loads(line.decode("utf-8", "replace"))
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _prune_effort() -> None:
+    """Drop the state of transcripts that are gone, and temp files left behind."""
+    try:
+        entries = list(os.scandir(_EFFORT_DIR))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.name.endswith(".tmp"):
+                stale = time.time() - entry.stat().st_mtime > 3600
+            else:
+                with open(entry.path, encoding="utf-8") as fh:
+                    stale = not os.path.exists(json.load(fh)["path"])
+            if stale:
+                os.remove(entry.path)
         except Exception:
             continue
-        if rec.get("type") != "user":
-            continue
-        message = rec.get("message") or {}
-        content = message.get("content")
-        if isinstance(content, str) and content.startswith(_EFFORT_MARK):
-            level = content[len(_EFFORT_MARK):].split()[0].strip(":,.")
-    return level, offset + len(raw) - len(remainder)
 
 
-def transcript_effort(path: str) -> str:
-    """The effort level last chosen with `/effort` in this session, or "".
+def transcript_ultracode(path: str) -> str:
+    """Whether `/effort` last turned ultracode "on" or "off" here, or "".
 
     This is the only observable that tracks an interactive toggle. Claude Code
-    sends no ultracode field to a status line and never writes the setting to
+    sends no ultracode field to a status line and never writes the toggle to
     disk, but the command's own output is persisted to the transcript, and the
     last one is what the session is running.
+
+    The state kept between renders is `offset`, the end of the bytes already
+    searched; `ultracode`, the newest found; and `back`, the start of them. A first
+    look at a huge transcript works backwards from the end for up to _BUDGET
+    seconds, and `back` is where the next render resumes. It is saved at every
+    step because Claude Code kills a render that a newer one overtakes. Until a
+    record is found or `back` reaches 0, the answer is unknown.
+
+    Positions are bytes: text mode on Windows collapses CRLF to LF, so a text
+    length falls short of the real offset.
     """
     if not path:
         return ""
     try:
         size = os.path.getsize(path)
-    except OSError:
+    except (OSError, ValueError):  # ValueError: a NUL in the path
         return ""
 
-    cached = {}
-    try:
-        with open(_EFFORT_CACHE, encoding="utf-8") as fh:
-            cached = json.load(fh)
-    except Exception:
-        pass
-
-    offset, level = 0, ""
-    if cached.get("path") == path and isinstance(cached.get("offset"), int):
-        # A file that shrank is a different session or a rewritten one; reading
-        # from the old offset would return whatever bytes now sit there.
-        if cached["offset"] <= size:
-            offset = cached["offset"]
-            level = str(cached.get("level") or "")
-
-    if offset == size and level:
-        return level
+    key = hashlib.sha256(path.encode("utf-8", "replace")).hexdigest()[:16]
+    cache = os.path.join(_EFFORT_DIR, f"{key}.json")
+    state = _load_effort(cache, path, size)
+    if state and state["offset"] == size and not state["back"]:
+        return state["ultracode"]
 
     try:
         with open(path, "rb") as fh:
-            fh.seek(offset)
-            level, offset = _scan_effort(fh.read(), offset, level)
+            if state is None:
+                _prune_effort()
+                end = _complete_end(fh, 0, size)
+                state = {"path": path, "offset": end, "ultracode": "", "back": end}
+            else:
+                end = _complete_end(fh, state["offset"], size)
+                toggle = _newest_toggle(fh, state["offset"], end)
+                state["offset"] = end
+                if toggle:
+                    state["ultracode"], state["back"] = toggle, 0
+            _save_effort(cache, state)
+
+            deadline = time.monotonic() + _BUDGET
+            while state["back"]:
+                lo = max(0, state["back"] - _STEP)
+                state["ultracode"] = _newest_toggle(fh, lo, state["back"])
+                state["back"] = 0 if state["ultracode"] else lo
+                _save_effort(cache, state)
+                if time.monotonic() >= deadline:
+                    break
     except OSError:
-        return level
-
-    try:
-        with open(_EFFORT_CACHE, "w", encoding="utf-8") as fh:
-            json.dump({"path": path, "offset": offset, "level": level}, fh)
-    except OSError:
-        pass  # the read still stands; only the next one pays for it again
-    return level
+        pass  # what was read before the failure still stands
+    return state["ultracode"] if state else ""
 
 
-def settings_ultracode(cwd: str) -> bool:
-    """Whether a settings file in force for `cwd` enables ultracode.
+def settings_ultracode(project: str) -> bool:
+    """Whether a settings file in force for `project` enables ultracode.
 
     Claude Code's own precedence: project-local overrides project, which
     overrides user. The first file that *mentions* the key decides — absent is
@@ -251,9 +381,9 @@ def settings_ultracode(cwd: str) -> bool:
     user's setting.
     """
     candidates = (
-        os.path.join(cwd, ".claude", "settings.local.json"),
-        os.path.join(cwd, ".claude", "settings.json"),
-        os.path.join(os.path.expanduser("~"), ".claude", "settings.json"),
+        os.path.join(project, ".claude", "settings.local.json"),
+        os.path.join(project, ".claude", "settings.json"),
+        os.path.join(config_dir(), "settings.json"),
     )
     for path in candidates:
         try:
@@ -268,37 +398,24 @@ def settings_ultracode(cwd: str) -> bool:
     return False
 
 
-def ultracode_active(effort: str, cwd: str, transcript: str = "") -> bool:
-    """Whether this session is running ultracode rather than plain xhigh.
+def ultracode_active(effort: str, project: str, transcript: str = "") -> bool:
+    """Whether ultracode is on in this session, whatever its effort level.
 
-    Claude Code sends no ultracode field to a status line, and an interactive
-    toggle is never written to disk, so this is inference from what *is*
-    reachable. Two things make it honest rather than a guess:
+    Claude Code sends no ultracode field to a status line, so this is inference
+    from what is reachable: the last toggle `/effort` printed, or without one
+    the `ultracode` setting. The transcript comes first because a toggle
+    overrides the setting and is written nowhere else.
 
-    Ultracode forces effort to xhigh, so any other level rules it out outright
-    — which is what catches a settings file left saying `true` after the
-    session was switched to a lower level.
+    A model that reports no effort level can't run ultracode at all.
 
-    CLAUDE_CODE_EFFORT_LEVEL overrides effort for the whole session and is
-    inherited by this process, so when it is set it is the answer, and a
-    settings file disagreeing with it is not in force.
-
-    The gap that remains: switching from ultracode to plain xhigh with a
-    settings file still saying true reads as ultracode. Nothing observable
-    distinguishes those two.
+    Two gaps remain. `claude --effort ultracode` leaves no trace to read. And a
+    resumed session goes by the last toggle in its transcript, though a toggle
+    is only for the session it was made in.
     """
-    if effort != "xhigh":
+    if not effort:
         return False
-    # The transcript first: `/effort` is how ultracode actually gets turned on,
-    # and its output is the only trace that toggle leaves anywhere. A settings
-    # file can therefore only ever be staler than this.
-    chosen = transcript_effort(transcript)
-    if chosen:
-        return chosen == "ultracode"
-    env = (os.environ.get("CLAUDE_CODE_EFFORT_LEVEL") or "").strip().lower()
-    if env:
-        return env == "ultracode"
-    return settings_ultracode(cwd)
+    toggle = transcript_ultracode(transcript)
+    return toggle == "on" if toggle else settings_ultracode(project)
 
 
 def main() -> None:
@@ -318,12 +435,10 @@ def render(d: dict) -> None:
     # support it (absent on Opus 4.0/4.1, Sonnet 4.x, Haiku 4.5, claude-3-*), so it
     # simply drops out rather than rendering a misleading default.
     effort = str((d.get("effort") or {}).get("level") or "").strip()
-    # Ultracode is xhigh plus standing workflow orchestration, and it reaches
-    # here only as "xhigh" — there is no field for it. See ultracode_active for
-    # what the name is inferred from and where that inference stops.
-    ultra = ultracode_active(effort, cwd, str(d.get("transcript_path") or ""))
-    if ultra:
-        effort = "ultracode"
+    # Ultracode is a toggle of its own beside the level, with no field here. See
+    # ultracode_active for what it is inferred from and where that stops.
+    # Its settings are those of the folder Claude Code was started in, even after a cd.
+    ultra = ultracode_active(effort, ws.get("project_dir") or cwd, str(d.get("transcript_path") or ""))
     # Fast mode is a toggle (/fast) — shown only while it's on, never as "off".
     fast = bool(d.get("fast_mode"))
     # Output style reshapes every reply, so it belongs next to effort. "default"
@@ -358,14 +473,12 @@ def render(d: dict) -> None:
         # the primary read. Each drops out independently when unset, so a default
         # session still renders just the model.
         seg = c(MODEL_GRAY, model) if model else ""
-        for extra in (effort, FAST if fast else "", style):
-            if not extra:
-                continue
-            # Ultracode reports itself as xhigh, since it *is* xhigh plus
-            # standing workflow orchestration. Naming it takes its own colour:
-            # the same one Claude Code gives it in its top-right indicator.
-            colour = ULTRA if extra is effort and ultra else GREY
-            seg = f"{seg} {c(colour, extra)}" if seg else c(colour, extra)
+        # Ultracode takes the colour Claude Code itself gives it: it changes what
+        # the session does, not only how hard it thinks.
+        for colour, extra in ((GREY, effort), (ULTRA, "ultracode" if ultra else ""),
+                              (GREY, FAST if fast else ""), (GREY, style)):
+            if extra:
+                seg = f"{seg} {c(colour, extra)}" if seg else c(colour, extra)
         segs.append(seg)
 
     if ctx is not None:
@@ -384,7 +497,7 @@ def render(d: dict) -> None:
     quotas = [q for q in (quota_seg(rl.get("five_hour")),
                           quota_seg(rl.get("seven_day"))) if q]
     if quotas:
-        segs.append((c(GREY, CLK) if CLK else "") + c(GREY, " · ").join(quotas))
+        segs.append((c(GREY, CLK) if CLK else "") + c(GREY, f" {DOT} ").join(quotas))
 
     # Working directory, at the end.
     segs.append(c(GREY, short_dir(cwd)))

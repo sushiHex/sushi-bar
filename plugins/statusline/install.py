@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""Install/uninstall the sushi-bar status line into ~/.claude/settings.json.
+"""Install/uninstall the sushi-bar status line into ~/.claude/settings.json
+(or $CLAUDE_CONFIG_DIR/settings.json).
 
 A Claude Code plugin cannot contribute a main status line directly (only the
 `agent` and `subagentStatusLine` keys are accepted from plugin settings), so this
@@ -8,19 +9,23 @@ helper wires the bundled ``statusline.py`` into the user's own settings.json.
 Install:   python install.py --plugin-root "<CLAUDE_PLUGIN_ROOT>" [--ascii]
 Uninstall: python install.py --uninstall
 
-Install backs up any pre-existing `statusLine` block (once) to a sidecar file so
+Install backs up a `statusLine` block that isn't ours to a sidecar file so
 uninstall can restore it. Re-running install after a plugin update just refreshes
-the path; it never clobbers the original backup.
+the path; it leaves that backup, and any other key of the block, alone. Uninstall
+touches only a block that is ours.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 
-SETTINGS = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
-BACKUP = os.path.join(os.path.expanduser("~"), ".claude", ".statusline-sushi-backup.json")
+# Where Claude Code reads its settings: CLAUDE_CONFIG_DIR moves them.
+CONFIG = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+SETTINGS = os.path.join(CONFIG, "settings.json")
+BACKUP = os.path.join(CONFIG, ".statusline-sushi-backup.json")
 
 
 def _fwd(path: str) -> str:
@@ -46,6 +51,22 @@ def _save(path: str, data: dict) -> None:
         fh.write("\n")
 
 
+def _is_ours(status_line) -> bool:
+    """Whether a `statusLine` block is one that `install` wrote.
+
+    The script's name can't tell: `statusline.py` is what people call their own.
+    """
+    cmd = status_line.get("command") if isinstance(status_line, dict) else None
+    found = re.search(r'"([^"]+/statusline\.py)"', cmd) if isinstance(cmd, str) else None
+    if not found:
+        return False
+    try:
+        with open(found.group(1), encoding="utf-8", errors="replace") as fh:
+            return "sushi-bar status line" in fh.read(400)
+    except OSError:  # an old version's folder is gone after a plugin update
+        return "/plugins/cache/sushi-bar/" in found.group(1)
+
+
 def install(plugin_root: str, ascii_mode: bool) -> None:
     script = _fwd(os.path.join(plugin_root, "statusline.py"))
     if not os.path.isfile(script):
@@ -58,15 +79,15 @@ def install(plugin_root: str, ascii_mode: bool) -> None:
 
     settings = _load(SETTINGS)
 
-    # Back up an existing, non-sushi status line exactly once.
     existing = settings.get("statusLine")
-    if existing and not os.path.exists(BACKUP):
-        cmd = existing.get("command", "") if isinstance(existing, dict) else ""
-        if "statusline.py" not in cmd:  # don't back up a prior sushi install
-            _save(BACKUP, existing)
-            print(f"Backed up your previous status line to {_fwd(BACKUP)}")
+    block = {}
+    if _is_ours(existing):  # ours is no one's previous status line
+        block = existing  # with the user's own `refreshInterval`, `padding` and the like
+    elif existing:
+        _save(BACKUP, existing)
+        print(f"Backed up your previous status line to {_fwd(BACKUP)}")
 
-    settings["statusLine"] = {"type": "command", "command": command}
+    settings["statusLine"] = {**block, "type": "command", "command": command}
     _save(SETTINGS, settings)
     print("Installed sushi-bar status line.")
     print(f"  settings.json statusLine.command = {command}")
@@ -74,6 +95,10 @@ def install(plugin_root: str, ascii_mode: bool) -> None:
 
 def uninstall() -> None:
     settings = _load(SETTINGS)
+    current = settings.get("statusLine")
+    if current and not _is_ours(current):
+        print("The current status line isn't sushi-bar's; left it alone.")
+        return
     if os.path.exists(BACKUP):
         with open(BACKUP, "r", encoding="utf-8") as fh:
             settings["statusLine"] = json.load(fh)
@@ -89,6 +114,9 @@ def uninstall() -> None:
 
 
 def main() -> None:
+    # The paths printed may hold any character; a piped stdout on Windows defaults
+    # to the ANSI code page, and raising there would stop halfway through install.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--plugin-root")
     ap.add_argument("--ascii", action="store_true")
