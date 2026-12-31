@@ -51,20 +51,36 @@ def _save(path: str, data: dict) -> None:
         fh.write("\n")
 
 
+def _script(status_line) -> str:
+    """The statusline.py a `statusLine` block runs, quoted as `install` does, or ""."""
+    cmd = status_line.get("command") if isinstance(status_line, dict) else None
+    found = re.search(r'"([^"]+/statusline\.py)"', cmd) if isinstance(cmd, str) else None
+    return found.group(1) if found else ""
+
+
 def _is_ours(status_line) -> bool:
     """Whether a `statusLine` block is one that `install` wrote.
 
     The script's name can't tell: `statusline.py` is what people call their own.
     """
-    cmd = status_line.get("command") if isinstance(status_line, dict) else None
-    found = re.search(r'"([^"]+/statusline\.py)"', cmd) if isinstance(cmd, str) else None
-    if not found:
+    script = _script(status_line)
+    if not script:
         return False
     try:
-        with open(found.group(1), encoding="utf-8", errors="replace") as fh:
+        with open(script, encoding="utf-8", errors="replace") as fh:
             return "sushi-bar status line" in fh.read(400)
     except OSError:  # an old version's folder is gone after a plugin update
-        return "/plugins/cache/sushi-bar/" in found.group(1)
+        return "/plugins/cache/sushi-bar/" in script
+
+
+def _version(script: str) -> tuple[int, ...]:
+    """The version of the plugin folder `script` is in; () if it can't be told."""
+    try:
+        with open(os.path.join(os.path.dirname(script), ".claude-plugin", "plugin.json"),
+                  encoding="utf-8") as fh:
+            return tuple(int(n) for n in json.load(fh)["version"].split("."))
+    except Exception:  # the folder is gone, or it isn't a plugin's
+        return ()
 
 
 def install(plugin_root: str, ascii_mode: bool) -> None:
@@ -82,6 +98,15 @@ def install(plugin_root: str, ascii_mode: bool) -> None:
     existing = settings.get("statusLine")
     block = {}
     if _is_ours(existing):  # ours is no one's previous status line
+        ours, theirs = _version(script), _version(_script(existing))
+        if ours and ours < theirs:
+            # Every session shares settings.json, but one opened before a plugin
+            # update still runs the old install.py, and would undo it for them all.
+            print("Kept the installed sushi-bar status line {}: this session still has {} loaded.".format(
+                *(".".join(map(str, v)) for v in (theirs, ours))))
+            print("Run /reload-plugins, then /statusline:install again if you still need to. "
+                  "To go back to the older one, run /statusline:uninstall first.")
+            return
         block = existing  # with the user's own `refreshInterval`, `padding` and the like
     elif existing:
         _save(BACKUP, existing)

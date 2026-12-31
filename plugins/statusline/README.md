@@ -75,7 +75,9 @@ Remove it (restores your previous status line if there was one):
   Two cases can't be seen: a session started with `claude --effort ultracode` shows no label, and a
   resumed session goes by the last toggle in its transcript.
 - A plugin can't contribute a main status line directly, so `/statusline:install` is how it gets
-  wired in. After you **update** the plugin, re-run `/statusline:install` to refresh the path.
+  wired in. After you **update** the plugin, run `/reload-plugins`, then `/statusline:install` again
+  to refresh the path. Once is enough, since all sessions share it. A session that still has an older
+  version loaded won't replace a newer one (from 1.2.2 on).
 - Git branch is read straight from `.git/HEAD` — no `git` process spawned per render.
 
 **Requirements:** Python 3.9+ (`python` or `python3` on PATH). Cross-platform.
