@@ -1,6 +1,6 @@
 # ✍️ prose
 
-Three selectable **output styles** for Claude Code. They change how Claude writes
+Four selectable **output styles** for Claude Code. They change how Claude writes
 *to you*. They do not change what it builds.
 
 ```
