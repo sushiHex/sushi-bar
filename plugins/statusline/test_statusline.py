@@ -284,6 +284,59 @@ def test_reinstalling_keeps_the_users_own_keys(settings):
     assert read()["command"].startswith("SUSHI_STATUSLINE_ASCII=1 ")
 
 
+@pytest.fixture
+def versions(tmp_path):
+    """Plugin folders as the cache holds them, one per version."""
+    def folder(version: str) -> str:
+        root = tmp_path / "statusline" / version
+        (root / ".claude-plugin").mkdir(parents=True)
+        (root / ".claude-plugin" / "plugin.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+        (root / "statusline.py").write_bytes(pathlib.Path(sl.__file__).read_bytes())
+        return str(root)
+
+    return folder
+
+
+def test_a_session_with_an_older_version_loaded_does_not_undo_an_update(settings, versions, capsys):
+    """Seen live: one install moved every session to the new version, and 18
+    seconds later the same command in another session moved them all back."""
+    _write, read = settings
+    old, new = versions("1.9.0"), versions("1.10.0")  # numbers, not text: "1.9" > "1.10"
+    installer.install(new, False)
+    before = read()
+    capsys.readouterr()
+
+    installer.install(old, True)
+
+    assert read() == before
+    out = capsys.readouterr().out
+    assert "Kept" in out and "1.10.0" in out and "1.9.0" in out and "/reload-plugins" in out
+
+
+def test_updating_reinstalling_and_going_back_on_purpose_all_work(settings, versions):
+    _write, read = settings
+    old, new = versions("1.9.0"), versions("1.10.0")
+    for root in (old, new, new):
+        installer.install(root, False)
+        assert installer._fwd(root) in read()["command"]
+
+    installer.uninstall()
+    installer.install(old, False)
+
+    assert installer._fwd(old) in read()["command"]
+
+
+def test_a_newer_version_whose_folder_is_gone_is_replaced(settings, versions):
+    """Keeping it would leave no status line at all."""
+    write, read = settings
+    write({"type": "command", "command": '"C:/py.exe" "C:/u/.claude/plugins/cache/sushi-bar/statusline/99.0.0/statusline.py"'})
+    old = versions("1.9.0")
+
+    installer.install(old, False)
+
+    assert installer._fwd(old) in read()["command"]
+
+
 def test_install_writes_where_claude_code_reads(tmp_path):
     """In a child process: the paths are worked out on import."""
     home, work = tmp_path / "home", tmp_path / "\u6771"  # not in the ANSI code page either

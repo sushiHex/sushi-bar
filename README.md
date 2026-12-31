@@ -71,7 +71,7 @@ In order: **git branch** (with session name when it differs from the dir) · **m
 /statusline:uninstall        # restores your previous status line
 ```
 
-- A plugin can't set a main status line directly, so `/statusline:install` writes the `statusLine` block for you. Re-run it after updating the plugin.
+- A plugin can't set a main status line directly, so `/statusline:install` writes the `statusLine` block for you. After updating the plugin, run `/reload-plugins`, then `/statusline:install` again.
 - The **5h/7d trackers show only on Pro/Max, after the session's first API response** — every segment is optional and degrades cleanly.
 - The **output style** appears only when one is set. `default` earns no slot, and a plugin style (`prose:STELI5`) shows just the leaf — pairs well with [prose](plugins/prose).
 
