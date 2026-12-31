@@ -1,6 +1,6 @@
 ---
 name: ultrareview-slice
-description: Prepare `/code-review ultra` runs on an existing codebase (not just a branch diff): one slice of the highest-risk files, or the whole codebase partitioned into slices run in parallel, each under ultrareview's 500-file / 8,000-line cap, with their --fix edits collected onto one branch afterwards; or the same slices reviewed by `claude --cloud` sessions on cloud-session credit, findings pushed to branches and fetched back. Use when the user asks for a repo-wide, whole-codebase or "largest possible" ultrareview, when ultrareview reports "No changes to review" on a fresh branch, or when it refuses a diff as too large.
+description: Prepare `/code-review ultra` runs on an existing codebase (not just a branch diff), as one slice of the highest-risk files, or the whole codebase partitioned into slices run in parallel, each under ultrareview's 500-file / 8,000-line cap, with their --fix edits collected onto one branch afterwards; or the same slices reviewed by `claude --cloud` sessions on cloud-session credit, findings pushed to branches and fetched back. Use when the user asks for a repo-wide, whole-codebase or "largest possible" ultrareview, when ultrareview reports "No changes to review" on a fresh branch, or when it refuses a diff as too large.
 ---
 
 # Ultrareview slice
@@ -69,7 +69,7 @@ logged-in `claude` CLI.
    slice in `<git-common-dir>/ultra-slices.json` as it goes, so `clean` can undo even a
    build that failed halfway. It prints one command per slice.
 4. **Hand the user the launch.** Ultrareview bills usage credits (3 free runs per
-   account, then roughly $5-25 a review), so state the count and the cost. The user
+   account, then roughly 5-25 USD a review), so state the count and the cost. The user
    runs it; the agent never does, not even through this script:
 
    ```
@@ -90,10 +90,17 @@ logged-in `claude` CLI.
      run programs. It needs Claude Code 2.1.309 or later.
    - **Every launch is recorded before it starts,** and a slice launched before is
      skipped whatever happened to it, unless `--rerun`. A failed review may still be
-     running, and a rerun bills a new one. With the free runs
+     running, and a rerun bills a new one. A launch that was killed leaves
+     `slice-N.running` behind, which blocks that slice: the message names the file, and
+     the user deletes it once no launch is running.
+   - **It refuses a slice the build never finished,** or one that doesn't exist, before
+     anything starts. After a build that failed halfway, `clean` and build again.
+
+   With the free runs
    used and usage credits off, every run refuses within seconds ("Free ultrareviews
    used. Turn on usage credits to continue."), bills nothing, and leaves only a log:
-   turn credits on at https://claude.ai/settings/usage and launch again. Not
+   turn credits on at https://claude.ai/settings/usage and launch again with
+   `--rerun`, since those slices count as launched. Not
    documented: whether this form asks before billing once credits are on, and how
    many runs may go at once. Watch the first billed launch.
 5. **Fix from the findings (default).** Read every slice's findings, verify each
@@ -124,7 +131,8 @@ logged-in `claude` CLI.
 7. **Clean:** `build_slices.py clean --repo <repo>` removes the slice worktrees and
    branches and the manifest. It checks every slice before removing any, and refuses,
    unless `--force`, while a slice worktree holds edits not collected, never finished
-   building, or is no longer on its slice branch. Findings, patches and the fixes
+   building, or is no longer on its slice branch, or while the branch of a deleted
+   worktree holds commits not collected. Findings, patches and the fixes
    worktree are kept. Gitignored files in a slice worktree aren't checked and are
    lost.
 
@@ -134,13 +142,13 @@ Ultrareview bills usage credits only. A cloud-session bonus credit (or plan usag
 pays for ordinary `claude --cloud` sessions instead, so this mode runs the review
 itself as cloud sessions, one per slice, using the same plan and partition. The
 8,000-line cap belongs to ultrareview, but slices still keep each session focused.
-One measured example, hardline-mcp in November 2026 with the default cloud model: $2
-for a 1,000-line slice, $4 for a 5,700-line one (about 6 minutes), and about $21 for
+One measured example, hardline-mcp in November 2026 with the default cloud model: 2 USD
+for a 1,000-line slice, 4 USD for a 5,700-line one (about 6 minutes), and about 21 USD for
 the whole codebase in 7 slices (40,800 lines, all done within about 20 minutes).
-That's roughly $0.50 per 1,000 lines, plus a dollar or two fixed per session. Your
+That's roughly 0.50 USD per 1,000 lines, plus a dollar or two fixed per session. Your
 costs vary with the model, brief and code; this is not a price quote or a spending cap.
 Calibrate with one completed slice and the before/after credit balance, then estimate
-the rest. Don't apply Ultra's $5-25 estimate to cloud sessions, and don't promise to
+the rest. Don't apply Ultra's 5-25 USD estimate to cloud sessions, and don't promise to
 use up expiring credit. Fewer, larger slices are cheaper. Tell the user the estimate
 and get their go before launching: it spends their credit.
 
@@ -175,7 +183,9 @@ first real session does.
    - **the repo has an `origin`,** because sessions push there and `cloud-fetch` reads
      from it;
    - **the run name is a simple name:** letters, digits, `.`, `_`, `-`;
-   - **every prompt fits Windows' 32,767-character command line.**
+   - **every prompt fits Windows' 32,767-character command line;**
+   - **on Windows, `claude` is the native `claude.exe`,** because npm's `claude.cmd`
+     passes on only the first line of a prompt.
 3. **Launch:** the same without `--dry-run` (`--slices 1` to test one first). Each
    session gets its own hidden console (through `conhost.exe`, since Windows Terminal
    ignores "hidden"), because `--cloud` needs a terminal, not a visible one. The
@@ -201,7 +211,8 @@ first real session does.
    run grows: launch one slice to measure, then `--run <same run> --slices 2-7` adds
    the rest to the same run and the same `findings.jsonl`. It refuses a slice the run
    already launched, a different base commit, and a plan that now partitions
-   differently from the run's earlier slices.
+   differently from the run's earlier slices. A slice that an interrupted launch
+   never reached can still be launched.
 5. **Verify** every finding against source before reporting or fixing. Then delete
    the `review/<run>/*` branches on origin, once the user agrees.
 
@@ -236,9 +247,10 @@ works as usual.
 
    Paths are tried in order. Directories expand to their tracked files in sorted order.
    A file that would exceed the cap is skipped, and later smaller files can still fill
-   the remainder. `--rebuild` resets an existing audit branch to the base ref and
-   rebuilds it in place. Use it to change the slice; the base commit id changes each
-   time.
+   the remainder. Submodules are skipped. `--rebuild` resets an existing audit branch to
+   the base ref and rebuilds it in place. Use it to change the slice; the base commit id
+   changes each time. It refuses while the worktree has uncommitted changes, or commits
+   that no other branch has: keep those on a new branch first.
 4. **Hand the user the command.** The user runs it; it is billed and user-triggered, and
    the agent must never launch ultrareview itself:
 

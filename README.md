@@ -62,7 +62,7 @@ A richer status line, in one row:
 ⎇ master  Opus 4.8 high  128k ▒▒░░░░░░ 1M  ⧗ 7% 4h · 86% 2d  ~/repos/fonts
 ```
 
-In order: **git branch** (with session name when it differs from the dir) · **model + reasoning effort** (plus `⚡fast` while fast mode is on, and the **output style** when one is active) · **context** (tokens used · a dithered gray gauge · window capacity, derived per model) · **5h & 7d usage-limit trackers** (% used + time-to-reset, green→yellow→red) · **working dir**. Elements are separated by spacing (no dividers); it also keeps the terminal/tab title set.
+In order: **git branch** (with session name when it differs from the dir) · **model + reasoning effort** (plus `ultracode` and `⚡fast` while those are on, and the **output style** when one is active) · **context** (tokens used · a dithered gray gauge · window capacity, derived per model) · **5h & 7d usage-limit trackers** (% used + time-to-reset, green→yellow→red) · **working dir**. Elements are separated by spacing (no dividers); it also keeps the terminal/tab title set.
 
 ```
 /plugin install statusline@sushi-bar

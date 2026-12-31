@@ -5,7 +5,7 @@ argument-hint: [ascii]
 model: sonnet
 effort: low
 ---
-!`PY=$(command -v python || command -v python3); "$PY" "${CLAUDE_PLUGIN_ROOT}/install.py" --plugin-root "${CLAUDE_PLUGIN_ROOT}" $([ "$1" = "ascii" ] && echo --ascii)`
+!`PY=$(command -v python || command -v python3); "$PY" "${CLAUDE_PLUGIN_ROOT}/install.py" --plugin-root "${CLAUDE_PLUGIN_ROOT}" $([ "$0" = "ascii" ] && echo --ascii)`
 
 Report the result above.
 
